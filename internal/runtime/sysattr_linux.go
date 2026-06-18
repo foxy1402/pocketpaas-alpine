@@ -22,9 +22,8 @@ func init() {
 
 func setSysProcAttr(cmd *exec.Cmd, rootfsPath string) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid: true,
-		Setsid:  true,
-		Chroot:  rootfsPath,
+		Setsid: true,
+		Chroot: rootfsPath,
 	}
 }
 
