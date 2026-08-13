@@ -166,13 +166,13 @@ func (srv *Server) runPull(appID, imageRef, destDir string, existingEP, existing
 
 	img, err := registry.Pull(ctx, imageRef, creds, ch)
 	if err != nil {
-		ch <- "ERROR: " + err.Error()
+		notify(ch, "ERROR: "+err.Error())
 		_ = srv.store.UpdateStatus(appID, store.StatusError)
 		return
 	}
 
 	if err := registry.Extract(img, destDir, ch); err != nil {
-		ch <- "ERROR: " + err.Error()
+		notify(ch, "ERROR: "+err.Error())
 		_ = srv.store.UpdateStatus(appID, store.StatusError)
 		return
 	}
@@ -201,13 +201,26 @@ func (srv *Server) runPull(appID, imageRef, destDir string, existingEP, existing
 			detected = append(detected, fmt.Sprintf("port=%d", port))
 		}
 		if len(detected) > 0 {
-			ch <- "Auto-configured from image: " + strings.Join(detected, ", ")
+			notify(ch, "Auto-configured from image: "+strings.Join(detected, ", "))
 		}
 	}
 
 	_ = srv.store.UpdateRootfsPath(appID, destDir)
 	_ = srv.store.UpdateStatus(appID, store.StatusStopped)
-	ch <- "DONE"
+	notify(ch, "DONE")
+}
+
+// notify sends a message to the pull-progress channel without blocking.
+// A pull may have no SSE consumer (browser tab closed), and a blocking send
+// on the full buffer would wedge runPull forever — leaving the app stuck in
+// "pulling" state because the deferred ClosePullChannel never runs.
+// Completion itself is signalled by the channel close, so dropped messages
+// never hide the final result.
+func notify(ch chan<- string, msg string) {
+	select {
+	case ch <- msg:
+	default:
+	}
 }
 
 func (srv *Server) postPullApp(w http.ResponseWriter, r *http.Request) {
@@ -460,4 +473,3 @@ func (srv *Server) parseAppForm(r *http.Request, existing *store.App) (*store.Ap
 
 	return app, errs
 }
-

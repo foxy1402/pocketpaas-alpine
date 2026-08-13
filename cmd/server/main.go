@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"syscall"
 	"time"
 
 	"apphive/internal/api"
@@ -97,9 +100,33 @@ func main() {
 		rev = "dev"
 	}
 	log.Printf("pocketpaas %s (built %s) listening on %s (data: %s)", rev, buildTime, addr, dataDir)
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatalf("listen: %v", err)
+
+	httpSrv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		// SSE endpoints (logs, pull progress, deploy) are long-lived by
+		// design; ReadTimeout/WriteTimeout would kill them, so leave them
+		// zero and rely on the handlers' own keepalive writes.
+		IdleTimeout: 120 * time.Second,
 	}
+
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("listen: %v", err)
+		}
+	}()
+
+	// Wait for SIGINT/SIGTERM, then drain connections and stop app processes.
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+	log.Printf("shutting down…")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(shutdownCtx)
+	mgr.Shutdown(10 * time.Second)
 }
 
 func autoStartApps(s *store.AppStore, mgr *runtime.Manager) {

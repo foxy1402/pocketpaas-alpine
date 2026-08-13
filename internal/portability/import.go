@@ -8,11 +8,19 @@ import (
 	"apphive/internal/store"
 )
 
+// maxImportSize caps the export JSON payload (10 MB is far more than any
+// realistic app-config export). Multipart form limits only constrain in-memory
+// size — larger uploads spill to temp files, so ReadAll needs its own bound.
+const maxImportSize = 10 << 20
+
 // ParseExport reads and validates a JSON export from r without importing to the store.
 func ParseExport(r io.Reader) (*ExportFile, error) {
-	data, err := io.ReadAll(r)
+	data, err := io.ReadAll(io.LimitReader(r, maxImportSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("read body: %w", err)
+	}
+	if len(data) > maxImportSize {
+		return nil, fmt.Errorf("export file exceeds %d bytes", maxImportSize)
 	}
 	var ef ExportFile
 	if err := json.Unmarshal(data, &ef); err != nil {
@@ -30,6 +38,10 @@ func ParseExport(r io.Reader) (*ExportFile, error) {
 func ImportParsed(ef *ExportFile, s *store.AppStore) (*ImportResult, error) {
 	result := &ImportResult{}
 	for _, ea := range ef.Apps {
+		if ea.ID == "" {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: missing app ID, skipped", ea.Name))
+			continue
+		}
 		existing, err := s.Get(ea.ID)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", ea.Name, err))
@@ -69,12 +81,12 @@ func Import(r io.Reader, s *store.AppStore) (*ImportResult, error) {
 // exportedToApp converts an ExportedApp to a store.App ready for creation.
 func exportedToApp(ea ExportedApp) *store.App {
 	app := &store.App{
-		ID:              ea.ID,
-		Name:            ea.Name,
-		ImageRef:        ea.ImageRef,
-		Entrypoint:      ea.Entrypoint,
-		Command:         ea.Command,
-		WorkDir:         ea.WorkDir,
+		ID:         ea.ID,
+		Name:       ea.Name,
+		ImageRef:   ea.ImageRef,
+		Entrypoint: ea.Entrypoint,
+		Command:    ea.Command,
+		WorkDir:    ea.WorkDir,
 		// RootfsPath intentionally left empty — image must be re-pulled on new host.
 		EnvVars:         ea.EnvVars,
 		Status:          store.StatusStopped,

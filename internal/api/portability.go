@@ -279,6 +279,7 @@ func (srv *Server) runSequentialDeploy(ds *runtime.DeployState, appIDs []string,
 
 		// ── Start ──
 		dlog.Write("│  Starting app…")
+		stable := false
 		if srv.manager.IsRunning(app.ID) {
 			_ = srv.manager.Stop(app.ID)
 		}
@@ -289,18 +290,25 @@ func (srv *Server) runSequentialDeploy(ds *runtime.DeployState, appIDs []string,
 			time.Sleep(5 * time.Second)
 			if srv.manager.IsRunning(app.ID) {
 				dlog.Write("│  ✓ Running")
+				stable = true
 			} else {
 				dlog.Write("│  ⚠ Exited shortly after start — check app logs")
 			}
 		}
 
-		// ── Prune ── (always prune to free ephemeral storage for next app)
-		dlog.Write("│  Pruning rootfs…")
-		if err := runtime.PruneRootfsKeepDNS(destDir); err != nil {
-			dlog.Write("│  ✗ Prune error: " + err.Error())
+		// ── Prune ── free ephemeral storage for the next app, but only when
+		// the app is actually running. Deleting the rootfs after a failed or
+		// crashed start would make the app impossible to start or debug.
+		if stable {
+			dlog.Write("│  Pruning rootfs…")
+			if err := runtime.PruneRootfsKeepDNS(destDir); err != nil {
+				dlog.Write("│  ✗ Prune error: " + err.Error())
+			} else {
+				_ = srv.store.UpdateRootfsPath(app.ID, "")
+				dlog.Write("│  Disk freed ✓")
+			}
 		} else {
-			_ = srv.store.UpdateRootfsPath(app.ID, "")
-			dlog.Write("│  Disk freed ✓")
+			dlog.Write("│  Keeping rootfs (app not stable)")
 		}
 
 		dlog.Write("└─ Done")

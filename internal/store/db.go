@@ -10,7 +10,10 @@ import (
 
 // Open opens (or creates) the SQLite database at path and runs migrations.
 func Open(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", path+"?_foreign_keys=on&_journal_mode=WAL")
+	// modernc.org/sqlite applies connection pragmas via the `_pragma=` DSN
+	// form (mattn-style `_foreign_keys=`/`_journal_mode=` are ignored).
+	db, err := sql.Open("sqlite",
+		path+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}

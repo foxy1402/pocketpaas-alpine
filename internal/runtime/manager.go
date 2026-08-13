@@ -43,9 +43,9 @@ type Manager struct {
 	procs   map[string]*Process           // appID -> active process
 	logs    map[string]*LogBuffer         // appID -> log buffer (persists across restarts)
 	health  map[string]HealthState        // appID -> last health check result
-	pulls   map[string]chan string         // appID -> pull-progress channel
-	pingers map[string]context.CancelFunc  // appID -> cancel func for health pinger
-	deploy  *DeployState                   // non-nil when deploy is active or recently done
+	pulls   map[string]chan string        // appID -> pull-progress channel
+	pingers map[string]context.CancelFunc // appID -> cancel func for health pinger
+	deploy  *DeployState                  // non-nil when deploy is active or recently done
 	store   *store.AppStore
 	dataDir string
 }
@@ -75,6 +75,8 @@ func (m *Manager) StartDeploy() *DeployState {
 			return nil // still running
 		}
 	}
+	// Note: the check-and-replace happens under m.mu, so two concurrent
+	// callers can never both acquire the deploy slot.
 	m.deploy = &DeployState{
 		Log:  newLogBuffer(),
 		Done: make(chan struct{}),
@@ -140,6 +142,8 @@ func (m *Manager) Start(appID string) error {
 		return err
 	}
 
+	// Register the process under the lock (still held) so a concurrent Stop
+	// can never miss an already-spawned process.
 	m.procs[appID] = proc
 	_ = m.store.UpdateStatus(appID, store.StatusRunning)
 	_ = m.store.SetLastStarted(appID)
@@ -147,9 +151,13 @@ func (m *Manager) Start(appID string) error {
 	// Watch the process in a goroutine; update status when it exits.
 	go func() {
 		exitErr := proc.wait()
+		// Only after the map entry is gone is the stop "complete". Stop()
+		// waits on proc.done, so closing it here (not in wait()) guarantees
+		// a subsequent Start/Restart never sees the stale procs entry.
 		m.mu.Lock()
 		delete(m.procs, appID)
 		m.mu.Unlock()
+		close(proc.done)
 
 		if proc.isStopping() {
 			// Intentional stop — don't overwrite the status set by Stop().
@@ -281,7 +289,7 @@ func (m *Manager) RemoveApp(appID string) {
 }
 
 // StartHealthPinger begins a background goroutine that pings the app's health
-// endpoint every 15 s. Any existing pinger for the same app is cancelled first.
+// endpoint every 30 s. Any existing pinger for the same app is cancelled first.
 func (m *Manager) StartHealthPinger(app *store.App) {
 	if app.HealthEndpoint == "" || app.ExposedPort == 0 {
 		return
@@ -328,4 +336,41 @@ func (m *Manager) HealthStatus(appID string) HealthState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.health[appID]
+}
+
+// Shutdown stops all health pingers and terminates every running app process,
+// waiting up to timeout in total for them to exit. Call it on server shutdown
+// so app subprocesses are not left orphaned.
+func (m *Manager) Shutdown(timeout time.Duration) {
+	m.mu.Lock()
+	for id, cancel := range m.pingers {
+		cancel()
+		delete(m.pingers, id)
+	}
+	procs := make([]*Process, 0, len(m.procs))
+	for _, p := range m.procs {
+		procs = append(procs, p)
+	}
+	m.mu.Unlock()
+
+	if len(procs) == 0 {
+		return
+	}
+
+	// Signal everything first so the processes exit in parallel.
+	for _, p := range procs {
+		p.stop()
+	}
+
+	deadline := time.Now().Add(timeout)
+	for _, p := range procs {
+		waitFor := time.Until(deadline)
+		if waitFor < 0 {
+			waitFor = 0
+		}
+		select {
+		case <-p.done:
+		case <-time.After(waitFor):
+		}
+	}
 }

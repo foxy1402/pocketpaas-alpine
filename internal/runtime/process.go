@@ -475,11 +475,12 @@ func (p *Process) stop() {
 	p.cancel()
 }
 
-// wait blocks until the process exits and returns the exit error (nil = clean exit).
+// wait blocks until the process exits and returns the exit error (nil = clean
+// exit). It does NOT close p.done — the manager's reaper closes it after
+// removing the process from its map, so Stop() returning implies the slot is
+// free for a new Start().
 func (p *Process) wait() error {
-	err := p.cmd.Wait()
-	close(p.done)
-	return err
+	return p.cmd.Wait()
 }
 
 // pid returns the OS process ID, or 0 if not started.
