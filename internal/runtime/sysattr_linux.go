@@ -27,8 +27,16 @@ func setSysProcAttr(cmd *exec.Cmd, rootfsPath string) {
 	}
 }
 
-func killProcessGroup(pid int) {
-	if pid > 0 {
+// killProcessGroupSignal signals the whole process group: SIGTERM when
+// graceful, SIGKILL otherwise. The child runs in its own session (Setsid), so
+// a negative PID targets the group leader's session members.
+func killProcessGroupSignal(pid int, graceful bool) {
+	if pid <= 0 {
+		return
+	}
+	if graceful {
 		syscall.Kill(-pid, syscall.SIGTERM)
+	} else {
+		syscall.Kill(-pid, syscall.SIGKILL)
 	}
 }

@@ -210,7 +210,7 @@ func startProcess(app *store.App, logs *LogBuffer) (*Process, error) {
 		go func() {
 			select {
 			case <-ctx.Done():
-				killProcessGroup(p.cmd.Process.Pid)
+				killProcessGroupSignal(p.cmd.Process.Pid, true)
 			case <-p.done:
 			}
 		}()
@@ -469,8 +469,19 @@ func (p *Process) isStopping() bool {
 func (p *Process) stop() {
 	p.markStopping()
 	if p.cmd.Process != nil {
-		killProcessGroup(p.cmd.Process.Pid)
+		killProcessGroupSignal(p.cmd.Process.Pid, true)
 		p.cmd.Process.Signal(os.Interrupt)
+	}
+	p.cancel()
+}
+
+// kill force-terminates the process group. Used as the escalation path when a
+// SIGTERM-resistant app ignores stop().
+func (p *Process) kill() {
+	p.markStopping()
+	if p.cmd.Process != nil {
+		killProcessGroupSignal(p.cmd.Process.Pid, false)
+		_ = p.cmd.Process.Kill()
 	}
 	p.cancel()
 }

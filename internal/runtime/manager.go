@@ -48,17 +48,22 @@ type Manager struct {
 	deploy  *DeployState                  // non-nil when deploy is active or recently done
 	store   *store.AppStore
 	dataDir string
+
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{} // closed when Shutdown begins
+	shuttingDown bool
 }
 
 func NewManager(s *store.AppStore, dataDir string) *Manager {
 	return &Manager{
-		procs:   make(map[string]*Process),
-		logs:    make(map[string]*LogBuffer),
-		health:  make(map[string]HealthState),
-		pulls:   make(map[string]chan string),
-		pingers: make(map[string]context.CancelFunc),
-		store:   s,
-		dataDir: dataDir,
+		procs:      make(map[string]*Process),
+		logs:       make(map[string]*LogBuffer),
+		health:     make(map[string]HealthState),
+		pulls:      make(map[string]chan string),
+		pingers:    make(map[string]context.CancelFunc),
+		store:      s,
+		dataDir:    dataDir,
+		shutdownCh: make(chan struct{}),
 	}
 }
 
@@ -119,6 +124,10 @@ func (m *Manager) LogBuffer(appID string) *LogBuffer {
 func (m *Manager) Start(appID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.shuttingDown {
+		return fmt.Errorf("server is shutting down")
+	}
 
 	if _, ok := m.procs[appID]; ok {
 		return fmt.Errorf("app is already running")
@@ -194,7 +203,9 @@ func (m *Manager) Start(appID string) error {
 	return nil
 }
 
-// Stop stops the app subprocess, waits up to 10 s, then force-kills via context.
+// Stop stops the app subprocess. It sends SIGTERM, waits up to 10 s, then
+// escalates to SIGKILL so a SIGTERM-resistant app cannot leave a stale procs
+// entry that blocks the next Start.
 func (m *Manager) Stop(appID string) error {
 	m.mu.Lock()
 	proc, ok := m.procs[appID]
@@ -206,9 +217,12 @@ func (m *Manager) Stop(appID string) error {
 
 	proc.stop()
 
-	select {
-	case <-proc.done:
-	case <-time.After(10 * time.Second):
+	stopped := waitDone(proc, 10*time.Second)
+	if !stopped {
+		// Escalate to SIGKILL; the reaper frees the map slot when the process
+		// finally exits, so a subsequent Start never sees the stale entry.
+		proc.kill()
+		waitDone(proc, 5*time.Second)
 	}
 
 	_ = m.store.UpdateStatus(appID, store.StatusStopped)
@@ -338,39 +352,122 @@ func (m *Manager) HealthStatus(appID string) HealthState {
 	return m.health[appID]
 }
 
+// SignalShutdown closes the shutdown channel (idempotently), waking SSE
+// handlers and in-flight deploys so they terminate before the HTTP drain.
+func (m *Manager) SignalShutdown() {
+	m.shutdownOnce.Do(func() { close(m.shutdownCh) })
+}
+
+// ShutdownChan returns a channel that is closed when shutdown begins.
+func (m *Manager) ShutdownChan() <-chan struct{} {
+	return m.shutdownCh
+}
+
+// ShutdownContext returns a context that is cancelled when shutdown begins.
+func (m *Manager) ShutdownContext() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-m.shutdownCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx
+}
+
 // Shutdown stops all health pingers and terminates every running app process,
-// waiting up to timeout in total for them to exit. Call it on server shutdown
-// so app subprocesses are not left orphaned.
+// waiting up to timeout in total for them to exit. Processes still alive at
+// the deadline are force-killed, and processes started mid-shutdown (e.g. by
+// an in-flight deploy) are swept up and stopped too, so nothing is orphaned.
 func (m *Manager) Shutdown(timeout time.Duration) {
+	m.SignalShutdown()
+
 	m.mu.Lock()
 	for id, cancel := range m.pingers {
 		cancel()
 		delete(m.pingers, id)
 	}
-	procs := make([]*Process, 0, len(m.procs))
+	m.shuttingDown = true
+	stopping := make(map[*Process]struct{}, len(m.procs))
+	initial := make([]*Process, 0, len(m.procs))
 	for _, p := range m.procs {
-		procs = append(procs, p)
+		stopping[p] = struct{}{}
+		initial = append(initial, p)
 	}
 	m.mu.Unlock()
 
-	if len(procs) == 0 {
-		return
-	}
-
 	// Signal everything first so the processes exit in parallel.
-	for _, p := range procs {
+	for _, p := range initial {
 		p.stop()
 	}
 
 	deadline := time.Now().Add(timeout)
-	for _, p := range procs {
-		waitFor := time.Until(deadline)
-		if waitFor < 0 {
-			waitFor = 0
+	for {
+		// Stop any processes that appeared since the last sweep (e.g. started
+		// by an in-flight deploy after the initial snapshot).
+		m.mu.Lock()
+		var fresh []*Process
+		for _, p := range m.procs {
+			if _, ok := stopping[p]; !ok {
+				stopping[p] = struct{}{}
+				fresh = append(fresh, p)
+			}
 		}
-		select {
-		case <-p.done:
-		case <-time.After(waitFor):
+		left := len(m.procs)
+		m.mu.Unlock()
+
+		for _, p := range fresh {
+			p.stop()
 		}
+
+		if left == 0 {
+			return
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		poll := 100 * time.Millisecond
+		if poll > remaining {
+			poll = remaining
+		}
+		time.Sleep(poll)
+	}
+
+	// Deadline hit with processes still alive: escalate to SIGKILL. They run
+	// in their own sessions, so server exit alone would not take them down.
+	m.mu.Lock()
+	survivors := make([]*Process, 0, len(m.procs))
+	for _, p := range m.procs {
+		survivors = append(survivors, p)
+	}
+	m.mu.Unlock()
+	for _, p := range survivors {
+		p.kill()
+	}
+
+	// Give the reaper a moment to collect the killed processes.
+	collectDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(collectDeadline) {
+		m.mu.Lock()
+		left := len(m.procs)
+		m.mu.Unlock()
+		if left == 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// waitDone waits up to d for p's done channel and reports whether it closed.
+func waitDone(p *Process, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+		return true
+	case <-timer.C:
+		return false
 	}
 }

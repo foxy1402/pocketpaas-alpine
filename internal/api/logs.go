@@ -55,6 +55,9 @@ func (srv *Server) getLogsSSE(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flusher.Flush()
+		case <-srv.manager.ShutdownChan():
+			// Server is shutting down; don't hold the connection open.
+			return
 		case <-r.Context().Done():
 			return
 		}

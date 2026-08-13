@@ -169,6 +169,9 @@ func (srv *Server) getDeployStream(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "event: done\ndata: done\n\n")
 			flusher.Flush()
 			return
+		case <-srv.manager.ShutdownChan():
+			// Server is shutting down; don't hold the connection open.
+			return
 		case <-r.Context().Done():
 			return
 		}
@@ -196,6 +199,15 @@ func (srv *Server) runSequentialDeploy(ds *runtime.DeployState, appIDs []string,
 	}
 
 	for i, appID := range appIDs {
+		// Bail out early if the server is shutting down mid-deploy.
+		select {
+		case <-srv.manager.ShutdownChan():
+			dlog.Write("")
+			dlog.Write("Deploy aborted: server is shutting down.")
+			return
+		default:
+		}
+
 		app, err := srv.store.Get(appID)
 		if err != nil || app == nil {
 			dlog.Write(fmt.Sprintf("[%d/%d] SKIP: app %s not found", i+1, total, appID))
@@ -220,8 +232,10 @@ func (srv *Server) runSequentialDeploy(ds *runtime.DeployState, appIDs []string,
 			}
 		}()
 
-		// Context covers both manifest fetch AND layer downloads — cancel only after Extract.
-		pullCtx, pullCancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		// Context covers both manifest fetch AND layer downloads — cancel only
+		// after Extract. Deriving from the shutdown context aborts a long pull
+		// when the server is shutting down.
+		pullCtx, pullCancel := context.WithTimeout(srv.manager.ShutdownContext(), 30*time.Minute)
 		img, err := registry.Pull(pullCtx, app.ImageRef, creds, pullCh)
 		if err != nil {
 			pullCancel()
@@ -287,7 +301,12 @@ func (srv *Server) runSequentialDeploy(ds *runtime.DeployState, appIDs []string,
 			dlog.Write("│  ✗ Start failed: " + err.Error())
 		} else {
 			// Brief stabilisation window — if the process dies quickly it likely crashed.
-			time.Sleep(5 * time.Second)
+			select {
+			case <-srv.manager.ShutdownChan():
+				dlog.Write("│  Deploy aborted: server is shutting down.")
+				return
+			case <-time.After(5 * time.Second):
+			}
 			if srv.manager.IsRunning(app.ID) {
 				dlog.Write("│  ✓ Running")
 				stable = true

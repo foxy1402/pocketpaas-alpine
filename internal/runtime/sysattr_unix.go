@@ -15,8 +15,15 @@ func setSysProcAttr(cmd *exec.Cmd, _ string) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-func killProcessGroup(pid int) {
-	if pid > 0 {
+// killProcessGroupSignal signals the whole process group: SIGTERM when
+// graceful, SIGKILL otherwise.
+func killProcessGroupSignal(pid int, graceful bool) {
+	if pid <= 0 {
+		return
+	}
+	if graceful {
 		syscall.Kill(-pid, syscall.SIGTERM)
+	} else {
+		syscall.Kill(-pid, syscall.SIGKILL)
 	}
 }

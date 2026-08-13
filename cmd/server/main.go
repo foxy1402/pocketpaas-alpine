@@ -123,6 +123,11 @@ func main() {
 	<-quit
 	log.Printf("shutting down…")
 
+	// Signal first: this wakes SSE handlers (logs, pull, deploy), aborts
+	// in-flight deploys/pulls, and blocks new app starts — so the HTTP
+	// drain below doesn't stall behind long-lived streams.
+	mgr.SignalShutdown()
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
