@@ -121,13 +121,17 @@
           <p class="text-muted" style="font-size:13px">No env vars configured.</p>
           {{else}}
           <div>
-            {{range $app.EnvVars}}
+            {{range $i, $v := $app.EnvVars}}
             <div class="env-view-row">
-              <span class="env-view-key">{{.Key}}</span>
-              <span class="env-view-value" data-actual="{{.Value}}" data-hidden="{{maskValue .Value}}" data-showing="0">{{maskValue .Value}}</span>
+              <span class="env-view-key">{{$v.Key}}</span>
+              <!-- The plaintext value is NOT rendered in the page (audit M5):
+                   any HTML capture would leak secrets. It is fetched on
+                   reveal/copy from /apps/:id/env/:idx behind the same
+                   session cookie. -->
+              <span class="env-view-value" data-hidden="{{maskValue $v.Value}}" data-showing="0">{{maskValue $v.Value}}</span>
               <div class="env-actions">
-                <button class="icon-btn" title="Reveal" onclick="toggleEnvReveal(this)">👁</button>
-                <button class="icon-btn" title="Copy" onclick="copyEnvValue(this)">📋</button>
+                <button class="icon-btn" title="Reveal" onclick="toggleEnvReveal(this, '{{$app.ID}}', {{$i}})">👁</button>
+                <button class="icon-btn" title="Copy" onclick="copyEnvValue(this, '{{$app.ID}}', {{$i}})">📋</button>
               </div>
             </div>
             {{end}}

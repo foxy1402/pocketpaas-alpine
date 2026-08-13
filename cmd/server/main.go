@@ -46,9 +46,13 @@ func main() {
 		Password: os.Getenv("REGISTRY_PASSWORD"),
 	}
 
-	// Ensure data directory exists.
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
+	// Ensure data directory exists. Mode 0700: it contains the SQLite DB
+	// with env-var secrets in plaintext (H3) — no other local user may read it.
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		log.Fatalf("create data dir %s: %v", dataDir, err)
+	}
+	if err := os.Chmod(dataDir, 0700); err != nil {
+		log.Printf("warn: chmod data dir: %v", err)
 	}
 
 	// Open SQLite database.
@@ -58,6 +62,10 @@ func main() {
 		log.Fatalf("open database: %v", err)
 	}
 	defer db.Close()
+	// The DB inherits the default 0644 from SQLite's create; restrict it.
+	if err := os.Chmod(dbPath, 0600); err != nil {
+		log.Printf("warn: chmod database: %v", err)
+	}
 
 	appStore := store.NewAppStore(db)
 
@@ -71,6 +79,15 @@ func main() {
 
 	// Auth manager.
 	authMgr := auth.NewManager(password)
+
+	// Periodically evict expired session tokens (M4). Cheap, runs forever.
+	go func() {
+		ticker := time.NewTicker(15 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			authMgr.SweepExpired()
+		}
+	}()
 
 	// System resource sampler (CPU %, RAM MB) — updated every 10 s.
 	sampler := &sysinfo.Sampler{}

@@ -26,12 +26,12 @@ fi
 
 # ── Port availability check ─────────────────────────────────────────────────
 port_in_use() {
-  local p hex
-  p="$1"
-  hex="$(printf '%04X' "$p")"
-  grep -qsE ":${hex} " /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 0
+  # NB: no `local` — this script must run under dash as well as ash/bash.
+  _port="$1"
+  _hex="$(printf '%04X' "$_port")"
+  grep -qsE ":${_hex} " /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 0
   if command -v ss >/dev/null 2>&1; then
-    ss -tlnH 2>/dev/null | awk '{print $4}' | grep -qE ":${p}$" && return 0
+    ss -tlnH 2>/dev/null | awk '{print $4}' | grep -qE ":${_port}$" && return 0
   fi
   return 1
 }
@@ -176,17 +176,43 @@ if command -v apk >/dev/null 2>&1; then
 fi
 
 # ── Install binary ───────────────────────────────────────────────────────────
+# Mode 0700: the data dir holds the SQLite database with env-var secrets
+# in plaintext — only root may access it (audit H3).
 mkdir -p "$DATA_DIR"
+chmod 700 "$DATA_DIR"
 
 printf '  ─────────────────────────────────────────\n\n'
 
 DOWNLOAD_URL="https://github.com/$REPO/releases/latest/download/pocketpaas-$OS-$ARCH"
 printf '==> Downloading binary...\n'
+DOWNLOAD_OK=no
 if curl -fsSL "$DOWNLOAD_URL" -o "$BIN" 2>/dev/null; then
-  chmod +x "$BIN"
+  # Verify the release binary against its published SHA-256 checksum.
+  # Without this, a tampered release asset would install a backdoored
+  # server as root (audit M2). If the checksum file is missing we refuse
+  # to trust the download and fall back to building from source.
+  if curl -fsSL "$DOWNLOAD_URL.sha256" -o "$BIN.sha256" 2>/dev/null; then
+    _expected="$(awk '{print $1}' "$BIN.sha256")"
+    _actual="$(sha256sum "$BIN" | awk '{print $1}')"
+    rm -f "$BIN.sha256"
+    if [ "$_expected" = "$_actual" ]; then
+      printf '==> Checksum verified.\n'
+      DOWNLOAD_OK=yes
+    else
+      printf '✗ Checksum mismatch for %s — download may be tampered with.\n' "$BIN"
+      rm -f "$BIN"
+    fi
+  else
+    printf '==> No checksum file published; refusing to trust the download.\n'
+    rm -f "$BIN"
+  fi
+fi
+
+if [ "$DOWNLOAD_OK" = yes ]; then
+  chmod 755 "$BIN"
   printf '==> Downloaded -> %s\n' "$BIN"
 else
-  printf '==> No pre-built release found; building from source...\n'
+  printf '==> No verified release found; building from source...\n'
 
   if ! command -v go >/dev/null 2>&1; then
     if command -v apk >/dev/null 2>&1; then
@@ -194,7 +220,10 @@ else
       apk add --no-cache go git 2>/dev/null || true
     fi
     if ! command -v go >/dev/null 2>&1; then
-      GO_VERSION="$(curl -fsSL https://go.dev/VERSION?m=text 2>/dev/null | head -1 || echo go1.23.4)"
+      # Keep in sync with the go directive in go.mod (1.25.11 at the time of
+      # writing). The previous fallback (go1.23.4) predates it and would make
+      # the subsequent build fail when go.dev/VERSION is unreachable.
+      GO_VERSION="$(curl -fsSL https://go.dev/VERSION?m=text 2>/dev/null | head -1 || echo go1.25.11)"
       printf '==> Installing %s...\n' "$GO_VERSION"
       curl -fsSL "https://go.dev/dl/${GO_VERSION}.linux-${ARCH}.tar.gz" | tar -C /usr/local -xz
       export PATH="/usr/local/go/bin:$PATH"
@@ -245,7 +274,8 @@ depend() {
   after firewall
 }
 INITEOF
-chmod +x "$INIT_SCRIPT"
+# Mode 0700: the init script embeds DASHBOARD_PASSWORD in plaintext (audit H3).
+chmod 700 "$INIT_SCRIPT"
 
 # ── Enable on boot ───────────────────────────────────────────────────────────
 if command -v rc-update >/dev/null 2>&1; then

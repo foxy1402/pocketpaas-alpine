@@ -25,6 +25,12 @@ func (srv *Server) getLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (srv *Server) postLogin(w http.ResponseWriter, r *http.Request) {
+	// Per-client rate limit to stop online brute-force against the password (M1).
+	if !srv.auth.LoginAllowed(r.RemoteAddr) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "too many login attempts — try again later", http.StatusTooManyRequests)
+		return
+	}
 	password := r.FormValue("password")
 	if !srv.auth.CheckPassword(password) {
 		srv.render(w, "login.html", map[string]any{"Error": "Invalid password."})
@@ -154,14 +160,16 @@ func (srv *Server) deleteApp(w http.ResponseWriter, r *http.Request) {
 const pullTimeout = 30 * time.Minute
 
 // runPull executes a full pull+extract cycle for one app, sending progress to ch.
-// It is shared between single-app and pull-all flows.
-func (srv *Server) runPull(appID, imageRef, destDir string, existingEP, existingCMD []string, existingWorkDir string, existingPort int, ch chan<- string) {
+// It is shared between single-app, pull-all, and import-deploy flows.
+// The provided ctx bounds the total pull+extract time; callers pass the
+// server shutdown context so in-flight pulls are aborted on shutdown.
+func (srv *Server) runPull(ctx context.Context, appID, imageRef, destDir string, existingEP, existingCMD []string, existingWorkDir string, existingPort int, ch chan<- string) {
 	var creds *registry.Credentials
 	if srv.regCreds != nil && srv.regCreds.Username != "" {
 		creds = srv.regCreds
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), pullTimeout)
+	ctx, cancel := context.WithTimeout(ctx, pullTimeout)
 	defer cancel()
 
 	img, err := registry.Pull(ctx, imageRef, creds, ch)
@@ -213,7 +221,8 @@ func (srv *Server) runPull(appID, imageRef, destDir string, existingEP, existing
 // notify sends a message to the pull-progress channel without blocking.
 // A pull may have no SSE consumer (browser tab closed), and a blocking send
 // on the full buffer would wedge runPull forever — leaving the app stuck in
-// "pulling" state because the deferred ClosePullChannel never runs.
+// "pulling" state because the deferred finish() (which closes the channel)
+// never runs.
 // Completion itself is signalled by the channel close, so dropped messages
 // never hide the final result.
 func notify(ch chan<- string, msg string) {
@@ -232,7 +241,16 @@ func (srv *Server) postPullApp(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "stop the app before pulling a new image", http.StatusConflict)
 		return
 	}
-	if srv.manager.PullChannel(app.ID) != nil {
+	if srv.manager.IsPulling(app.ID) {
+		http.Error(w, "pull already in progress", http.StatusConflict)
+		return
+	}
+
+	// Reserve the pull slot synchronously (atomically) before spawning the
+	// goroutine, so a racing second request is rejected above instead of
+	// double-extracting into the same rootfs.
+	ch, finish, ok := srv.manager.ReservePull(app.ID)
+	if !ok {
 		http.Error(w, "pull already in progress", http.StatusConflict)
 		return
 	}
@@ -241,12 +259,29 @@ func (srv *Server) postPullApp(w http.ResponseWriter, r *http.Request) {
 	destDir := filepath.Join(srv.dataDir, "apps", app.ID, "rootfs")
 
 	go func() {
-		ch := srv.manager.OpenPullChannel(app.ID)
-		defer srv.manager.ClosePullChannel(app.ID)
-		srv.runPull(app.ID, app.ImageRef, destDir, app.Entrypoint, app.Command, app.WorkDir, app.ExposedPort, ch)
+		defer finish()
+		srv.runPull(srv.manager.ShutdownContext(), app.ID, app.ImageRef, destDir, app.Entrypoint, app.Command, app.WorkDir, app.ExposedPort, ch)
 	}()
 
 	http.Redirect(w, r, fmt.Sprintf("/apps/%s", app.ID), http.StatusSeeOther)
+}
+
+// getEnvValue returns the plaintext value of a single env var by index.
+// The detail page intentionally does not embed these values (M5), so the
+// reveal/copy buttons fetch them here behind the session cookie.
+func (srv *Server) getEnvValue(w http.ResponseWriter, r *http.Request) {
+	app := srv.mustGetApp(w, r)
+	if app == nil {
+		return
+	}
+	idx, err := strconv.Atoi(r.PathValue("idx"))
+	if err != nil || idx < 0 || idx >= len(app.EnvVars) {
+		http.Error(w, "no such env var", http.StatusNotFound)
+		return
+	}
+	srv.noStore(w)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = w.Write([]byte(app.EnvVars[idx].Value))
 }
 
 // getPullProgress streams pull progress via SSE.
@@ -312,6 +347,11 @@ func (srv *Server) getPullProgress(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// maxConcurrentPulls bounds how many pull+extract operations pull-all runs
+// at once. Extraction is memory-hungry; on a 128 MB box unbounded parallel
+// pulls (one per app) risk OOM — which is exactly why deploys are sequential.
+const maxConcurrentPulls = 2
+
 // postPullAll triggers a pull for every app in stopped/error/crashed state.
 func (srv *Server) postPullAll(w http.ResponseWriter, r *http.Request) {
 	apps, err := srv.store.List()
@@ -319,22 +359,47 @@ func (srv *Server) postPullAll(w http.ResponseWriter, r *http.Request) {
 		srv.serverError(w, err)
 		return
 	}
+
+	type pullJob struct {
+		app    *store.App
+		dest   string
+		ch     chan string
+		finish func()
+	}
+
+	var jobs []pullJob
 	for _, app := range apps {
 		if app.Status != store.StatusStopped &&
 			app.Status != store.StatusError &&
 			app.Status != store.StatusCrashed {
 			continue
 		}
-		if srv.manager.PullChannel(app.ID) != nil {
+		if srv.manager.IsRunning(app.ID) {
+			continue
+		}
+		// Claim each slot atomically; apps already being pulled are skipped.
+		ch, finish, ok := srv.manager.ReservePull(app.ID)
+		if !ok {
 			continue
 		}
 		_ = srv.store.UpdateStatus(app.ID, store.StatusPulling)
-		destDir := filepath.Join(srv.dataDir, "apps", app.ID, "rootfs")
-		go func(a *store.App, dest string) {
-			ch := srv.manager.OpenPullChannel(a.ID)
-			defer srv.manager.ClosePullChannel(a.ID)
-			srv.runPull(a.ID, a.ImageRef, dest, a.Entrypoint, a.Command, a.WorkDir, a.ExposedPort, ch)
-		}(app, destDir)
+		jobs = append(jobs, pullJob{
+			app:    app,
+			dest:   filepath.Join(srv.dataDir, "apps", app.ID, "rootfs"),
+			ch:     ch,
+			finish: finish,
+		})
+	}
+
+	// Run the reserved jobs through a small semaphore-bounded pool.
+	sem := make(chan struct{}, maxConcurrentPulls)
+	for _, job := range jobs {
+		go func(job pullJob) {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			defer job.finish()
+			srv.runPull(srv.manager.ShutdownContext(), job.app.ID, job.app.ImageRef, job.dest, job.app.Entrypoint, job.app.Command, job.app.WorkDir, job.app.ExposedPort, job.ch)
+		}(job)
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
@@ -399,10 +464,30 @@ func (srv *Server) render(w http.ResponseWriter, name string, data any) {
 		http.Error(w, "template not found: "+name, http.StatusInternalServerError)
 		return
 	}
+	// M5: pages contain sensitive app details (env var forms, deploy logs).
+	// Never cache them — shared terminals and browser back-buttons must not
+	// resurrect authenticated content from cache.
+	srv.noStore(w)
 	if err := t.ExecuteTemplate(w, name, data); err != nil {
 		log.Printf("template error (%s): %v", name, err)
 		http.Error(w, "render error", http.StatusInternalServerError)
 	}
+}
+
+// noStore sets anti-caching headers on sensitive responses (M5).
+func (srv *Server) noStore(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Pragma", "no-cache")
+	h.Set("Expires", "0")
+}
+
+// noStoreHandler wraps a handler so every response carries no-store headers.
+func (srv *Server) noStoreHandler(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.noStore(w)
+		h.ServeHTTP(w, r)
+	})
 }
 
 func (srv *Server) serverError(w http.ResponseWriter, err error) {
@@ -411,8 +496,12 @@ func (srv *Server) serverError(w http.ResponseWriter, err error) {
 }
 
 func (srv *Server) parseAppForm(r *http.Request, existing *store.App) (*store.App, []string) {
+	// Cap the request body so a malicious client cannot exhaust memory by
+	// submitting an arbitrarily large form (M6). 64 KB is ample for app
+	// configs, which are dominated by short env-var key/value pairs.
+	r.Body = http.MaxBytesReader(nil, r.Body, 64<<10)
 	if err := r.ParseForm(); err != nil {
-		return &store.App{}, []string{"Could not parse form."}
+		return &store.App{}, []string{"Could not parse form (request too large?)."}
 	}
 
 	app := &store.App{}
@@ -427,7 +516,17 @@ func (srv *Server) parseAppForm(r *http.Request, existing *store.App) (*store.Ap
 
 	app.Name = strings.TrimSpace(r.FormValue("name"))
 	app.ImageRef = strings.TrimSpace(r.FormValue("image_ref"))
-	app.HealthEndpoint = strings.TrimSpace(r.FormValue("health_endpoint"))
+	// Health endpoint must be a root-relative path ("/health") — anything
+	// else is rejected to prevent SSRF via the background health pinger.
+	rawHealth := strings.TrimSpace(r.FormValue("health_endpoint"))
+	healthValid := true
+	if rawHealth != "" {
+		if ep := store.SanitizeHealthEndpoint(rawHealth); ep != "" {
+			app.HealthEndpoint = ep
+		} else {
+			healthValid = false
+		}
+	}
 
 	// Entrypoint/command: preserve existing when field is blank (user didn't clear it)
 	// but allow explicit clearing by submitting a space character.
@@ -450,6 +549,7 @@ func (srv *Server) parseAppForm(r *http.Request, existing *store.App) (*store.Ap
 	}
 	app.AutoStart = r.FormValue("auto_start") == "on"
 	app.PruneAfterStart = r.FormValue("prune_after_start") == "on"
+	app.PruneAfterStart = r.FormValue("prune_after_start") == "on"
 
 	// Env vars: parallel arrays from form.
 	keys := r.Form["env_key"]
@@ -470,8 +570,20 @@ func (srv *Server) parseAppForm(r *http.Request, existing *store.App) (*store.Ap
 	if app.Name == "" {
 		errs = append(errs, "Name is required.")
 	}
+	if len(app.Name) > 200 {
+		errs = append(errs, "Name is too long (max 200 characters).")
+	}
 	if app.ImageRef == "" {
 		errs = append(errs, "Image reference is required.")
+	}
+	if len(app.ImageRef) > 512 {
+		errs = append(errs, "Image reference is too long (max 512 characters).")
+	}
+	if !healthValid {
+		errs = append(errs, "Health endpoint must be a root-relative path like /health.")
+	}
+	if app.ExposedPort != 0 && (app.ExposedPort < 1 || app.ExposedPort > 65535) {
+		errs = append(errs, "Exposed port must be between 1 and 65535.")
 	}
 
 	return app, errs

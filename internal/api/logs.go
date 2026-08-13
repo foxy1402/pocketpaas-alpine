@@ -65,6 +65,9 @@ func (srv *Server) getLogsSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func escapeLine(s string) string {
-	// SSE data fields must not contain raw newlines.
+	// SSE data fields must not contain raw \n or \r (a lone \r also
+	// terminates an SSE field and \r\n\n can forge a full event boundary,
+	// letting malicious app logs inject events into this stream).
+	s = strings.ReplaceAll(s, "\r", " ")
 	return strings.ReplaceAll(s, "\n", " ")
 }

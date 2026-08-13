@@ -4,6 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
+	"strings"
+
+	"github.com/google/uuid"
 
 	"apphive/internal/store"
 )
@@ -38,8 +42,11 @@ func ParseExport(r io.Reader) (*ExportFile, error) {
 func ImportParsed(ef *ExportFile, s *store.AppStore) (*ImportResult, error) {
 	result := &ImportResult{}
 	for _, ea := range ef.Apps {
-		if ea.ID == "" {
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: missing app ID, skipped", ea.Name))
+		// IDs become filesystem path segments (dataDir/apps/<id>/rootfs).
+		// Reject anything that is not a canonical UUID to rule out path
+		// traversal from a hostile export file.
+		if _, err := uuid.Parse(ea.ID); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: invalid app ID %q, skipped", ea.Name, ea.ID))
 			continue
 		}
 		existing, err := s.Get(ea.ID)
@@ -92,7 +99,7 @@ func exportedToApp(ea ExportedApp) *store.App {
 		Status:          store.StatusStopped,
 		AutoStart:       ea.AutoStart,
 		ExposedPort:     ea.ExposedPort,
-		HealthEndpoint:  ea.HealthEndpoint,
+		HealthEndpoint:  normalizeHealthEndpoint(ea.HealthEndpoint),
 		PruneAfterStart: ea.PruneAfterStart,
 	}
 	if app.Entrypoint == nil {
@@ -102,4 +109,16 @@ func exportedToApp(ea ExportedApp) *store.App {
 		app.Command = []string{}
 	}
 	return app
+}
+
+// normalizeHealthEndpoint enforces the same root-relative health-path rules
+// that the app form applies — a hostile export must not be able to point the
+// background pinger at arbitrary hosts (SSRF). Invalid values are dropped;
+// the app itself still imports fine.
+func normalizeHealthEndpoint(ep string) string {
+	sanitized := store.SanitizeHealthEndpoint(ep)
+	if strings.TrimSpace(ep) != "" && sanitized == "" {
+		log.Printf("import: dropped invalid health endpoint %q", ep)
+	}
+	return sanitized
 }

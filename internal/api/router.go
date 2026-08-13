@@ -84,6 +84,7 @@ func (srv *Server) buildProtectedMux() *http.ServeMux {
 	inner.HandleFunc("POST /apps/pull-all", srv.postPullAll)
 
 	inner.HandleFunc("GET /apps/{id}", srv.getAppDetail)
+	inner.HandleFunc("GET /apps/{id}/env/{idx}", srv.getEnvValue)
 	inner.HandleFunc("GET /apps/{id}/edit", srv.getEditApp)
 	inner.HandleFunc("POST /apps/{id}", srv.postUpdateApp)
 	inner.HandleFunc("DELETE /apps/{id}", srv.deleteApp)

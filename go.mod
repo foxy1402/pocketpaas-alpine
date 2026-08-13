@@ -1,6 +1,6 @@
 module apphive
 
-go 1.25.7
+go 1.25.11
 
 require (
 	github.com/google/go-containerregistry v0.21.6

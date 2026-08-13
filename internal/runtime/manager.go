@@ -251,23 +251,39 @@ func (m *Manager) IsRunning(appID string) bool {
 	return ok
 }
 
-// PID returns the PID of the running app, or 0.
-func (m *Manager) PID(appID string) int {
+// ReservePull atomically claims the exclusive pull slot for appID and
+// returns the progress channel to send on. Callers must invoke finish
+// exactly once when the pull completes; finish closes the channel and
+// unregisters it.
+//
+//	progress, finish, ok := mgr.ReservePull(id)
+//	if !ok { /* pull already in progress */ }
+//	defer finish()
+//
+// Claiming under a single lock acquisition closes the race where two
+// concurrent pull requests for the same app could both pass a separate
+// "is a pull active?" check: previously both goroutines would then
+// OpenPullChannel (the second overwriting the first's map entry) and the
+// first's deferred ClosePullChannel would close the second's channel —
+// panicking on send-to-closed-channel — and both would extract into the
+// same rootfs directory concurrently.
+func (m *Manager) ReservePull(appID string) (progress chan string, finish func(), ok bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if p, ok := m.procs[appID]; ok {
-		return p.pid()
+	if _, busy := m.pulls[appID]; busy {
+		return nil, nil, false
 	}
-	return 0
-}
-
-// OpenPullChannel creates a progress channel for a pull operation.
-func (m *Manager) OpenPullChannel(appID string) chan string {
 	ch := make(chan string, 64)
-	m.mu.Lock()
 	m.pulls[appID] = ch
-	m.mu.Unlock()
-	return ch
+	finish = func() {
+		m.mu.Lock()
+		if m.pulls[appID] == ch {
+			delete(m.pulls, appID)
+		}
+		m.mu.Unlock()
+		close(ch) // only finish closes it, and it runs exactly once
+	}
+	return ch, finish, true
 }
 
 // PullChannel returns the active pull progress channel, or nil.
@@ -277,17 +293,12 @@ func (m *Manager) PullChannel(appID string) chan string {
 	return m.pulls[appID]
 }
 
-// ClosePullChannel closes and removes the pull progress channel.
-func (m *Manager) ClosePullChannel(appID string) {
+// IsPulling reports whether a pull is in progress for the given app.
+func (m *Manager) IsPulling(appID string) bool {
 	m.mu.Lock()
-	ch, ok := m.pulls[appID]
-	if ok {
-		delete(m.pulls, appID)
-	}
-	m.mu.Unlock()
-	if ok {
-		close(ch)
-	}
+	defer m.mu.Unlock()
+	_, ok := m.pulls[appID]
+	return ok
 }
 
 // RemoveApp cleans up all in-memory state for a deleted app.
@@ -308,7 +319,16 @@ func (m *Manager) StartHealthPinger(app *store.App) {
 	if app.HealthEndpoint == "" || app.ExposedPort == 0 {
 		return
 	}
-	url := fmt.Sprintf("http://localhost:%d%s", app.ExposedPort, app.HealthEndpoint)
+	if app.ExposedPort <= 0 || app.ExposedPort > 65535 {
+		return
+	}
+	// HealthEndpoint must be a root-relative path (validated at form parse
+	// and on import); defend in depth in case a value comes from elsewhere.
+	ep := store.SanitizeHealthEndpoint(app.HealthEndpoint)
+	if ep == "" {
+		return
+	}
+	url := fmt.Sprintf("http://localhost:%d%s", app.ExposedPort, ep)
 
 	m.mu.Lock()
 	if cancel, ok := m.pingers[app.ID]; ok {
@@ -321,7 +341,14 @@ func (m *Manager) StartHealthPinger(app *store.App) {
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
-		client := &http.Client{Timeout: 2 * time.Second}
+		// Redirects are disabled: following a 3xx would let an app bounce
+		// the health check to an arbitrary external host (SSRF).
+		client := &http.Client{
+			Timeout: 2 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 		for {
 			select {
 			case <-ctx.Done():

@@ -34,10 +34,20 @@ jobs:
             -o pocketpaas-linux-arm64 \
             ./cmd/server
 
+      - name: Generate checksums
+        run: |
+          # install.sh verifies each binary against <name>.sha256 before
+          # installing it; a release without these files forces the source
+          # build path.
+          sha256sum pocketpaas-linux-amd64 > pocketpaas-linux-amd64.sha256
+          sha256sum pocketpaas-linux-arm64 > pocketpaas-linux-arm64.sha256
+
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             pocketpaas-linux-amd64
+            pocketpaas-linux-amd64.sha256
             pocketpaas-linux-arm64
+            pocketpaas-linux-arm64.sha256
           generate_release_notes: true

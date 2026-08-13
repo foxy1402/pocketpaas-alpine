@@ -61,29 +61,45 @@ document.addEventListener('htmx:afterRequest', function(e) {
   }
 });
 
-// Env var reveal/copy
-function toggleEnvReveal(btn) {
+// Env var reveal/copy — the plaintext value is never present in the page
+// nor cached in memory; it is fetched on demand from the server behind the
+// session cookie (M5).
+function fetchEnvValue(appId, idx) {
+  return fetch('/apps/' + encodeURIComponent(appId) + '/env/' + idx, {
+    credentials: 'same-origin',
+  }).then(resp => {
+    if (!resp.ok) throw new Error('fetch failed: ' + resp.status);
+    return resp.text();
+  });
+}
+
+function toggleEnvReveal(btn, appId, idx) {
   const row = btn.closest('.env-view-row');
   const val = row.querySelector('.env-view-value');
   const hidden = val.dataset.hidden;
-  const actual = val.dataset.actual;
   if (val.dataset.showing === '1') {
     val.textContent = hidden;
     val.dataset.showing = '0';
     btn.title = 'Reveal';
     btn.innerHTML = '&#x1F441;';
-  } else {
+    return;
+  }
+  val.textContent = '…';
+  fetchEnvValue(appId, idx).then(actual => {
     val.textContent = actual;
     val.dataset.showing = '1';
     btn.title = 'Hide';
     btn.innerHTML = '&#x1F648;';
-  }
+  }).catch(() => {
+    val.textContent = '(unable to load)';
+    showToast('Could not load secret value', 'error');
+  });
 }
 
-function copyEnvValue(btn) {
-  const row = btn.closest('.env-view-row');
-  const val = row.querySelector('.env-view-value').dataset.actual;
-  navigator.clipboard.writeText(val).then(() => showToast('Copied to clipboard', 'success'));
+function copyEnvValue(btn, appId, idx) {
+  fetchEnvValue(appId, idx).then(actual => {
+    navigator.clipboard.writeText(actual).then(() => showToast('Copied to clipboard', 'success'));
+  }).catch(() => showToast('Could not load secret value', 'error'));
 }
 
 // Client-side app search
